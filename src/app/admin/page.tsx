@@ -12,6 +12,7 @@ import {
   onSnapshot,
   Timestamp,
   limit,
+  doc,
   getCountFromServer,
   getDocs,
   startAfter,
@@ -32,6 +33,16 @@ import {
   formatTimeShort,
   formatElapsed,
 } from "@/lib/appTime";
+import {
+  DEFAULT_LOOK_ALIKES,
+  EMPTY_DIRECTORY,
+  LOOK_ALIKES_DOC,
+  groupVisits,
+  matchPlates,
+  normalizePlate,
+  parseLookAlikes,
+  type PlateDirectory,
+} from "@/lib/visits";
 
 // `arrivals` is append-only and grows ~990 documents a day, so reading all of
 // it on every page view gets steadily more expensive forever. Load a couple of
@@ -56,17 +67,20 @@ interface Notice {
   departure_time?: Timestamp;
   departure_location?: string;
   departure_image_url?: string;
+  // Filled in by src/lib/visits.ts; none of these are stored in Firestore.
+  departure_id?: string;
+  /** Every detection merged into this row, oldest first. */
+  reads?: Notice[];
+  vehicle?: string;
+  matched_owner?: string;
+  /** Registered plate, only when `license_plate` is a look-alike misread of it. */
+  matched_plate?: string;
 }
 
 interface PersonInfo {
   name: string;
   account_type: string;
   wardIds?: string[];
-}
-
-/** Must match normalizePlate() in functions/plates.js. */
-function normalizePlate(plate: string): string {
-  return plate.toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
 /**
@@ -110,20 +124,13 @@ function ownedPlates(d: DocumentData): string[] {
  * A guardian arrival is about the students being collected, so ward names win;
  * faculty and staff have no wards, hence the fall back to their own name.
  */
-function personFor(
-  n: Notice,
-  users: Map<string, PersonInfo>,
-  plateOwners: Map<string, string | null> = new Map(),
-): PersonInfo {
+function personFor(n: Notice, users: Map<string, PersonInfo>): PersonInfo {
   // No owner on the arrival means the pipeline found no match for the plate
   // when it was detected — typically because the plate was added or corrected
-  // afterwards. Resolve it against who owns that plate *now*, so those rows
-  // stop reading "unknown" once user management is fixed. An exact match
-  // only (no O/0, I/1 folding), and never when two people list the plate.
-  const ownerId =
-    n.owner_id ||
-    (n.license_plate ? plateOwners.get(normalizePlate(n.license_plate)) : undefined) ||
-    undefined;
+  // afterwards, or misread. matchPlates() resolves it against who owns that
+  // plate *now* (exactly, or by one look-alike swap, which the table stars),
+  // and never when two people could own it.
+  const ownerId = n.owner_id || n.matched_owner;
   const live = ownerId ? users.get(ownerId) : undefined;
 
   const wardIds =
@@ -145,75 +152,34 @@ function personFor(
   };
 }
 
-function groupArrivals(raw: Notice[]): Notice[] {
-  const byKey = new Map<string, Notice[]>();
-  const passthrough: Notice[] = [];
-
-  for (const n of raw) {
-    if (!n.license_plate) {
-      passthrough.push(n);
-      continue;
-    }
-    const day = zonedDayKey(n.arrival_time.toDate());
-    const key = `${n.license_plate.toLowerCase()}_${day}`;
-    if (!byKey.has(key)) byKey.set(key, []);
-    byKey.get(key)!.push(n);
-  }
-
-  const result: Notice[] = [...passthrough];
-
-  for (const group of byKey.values()) {
-    const sorted = [...group].sort((a, b) => a.arrival_time.toMillis() - b.arrival_time.toMillis());
-    const pendingArrivals: Notice[] = [];
-    for (const n of sorted) {
-      const status = (n.status || "").toLowerCase();
-      if (status === "left" && pendingArrivals.length > 0) {
-        const arrived = pendingArrivals.shift()!;
-        result.push({
-          ...arrived,
-          status: "left",
-          departure_time: n.arrival_time,
-          departure_location: n.entrance_location,
-          departure_image_url: n.image_url,
-        });
-      } else if (status === "arrived") {
-        pendingArrivals.push(n);
-      } else {
-        result.push(n);
-      }
-    }
-    result.push(...pendingArrivals);
-  }
-
-  return result.sort((a, b) => latestEventMillis(b) - latestEventMillis(a));
-}
-
 /**
- * When a row last had activity — its departure if it has one, else its arrival.
- *
- * A merged row keeps the *arrival's* timestamp, so sorting on `arrival_time`
- * filed a car that had just driven out under the time it drove in that morning.
- * A car seen leaving at 15:30 that arrived at 08:00 landed hundreds of rows
- * down, nowhere near the top where you would look for it right after watching
- * it happen.
- *
- * Sort key only. `arrival_time` stays the displayed timestamp, and the
- * date/stat filters still bucket a visit by when it started.
+ * Rows for the table or an export: grouped into visits, or one per detection.
+ * Either way each detection is first matched to a registered car.
  */
-function latestEventMillis(n: Notice): number {
-  const arrival = n.arrival_time.toMillis();
-  const departure = n.departure_time?.toMillis();
-  return departure !== undefined && departure > arrival ? departure : arrival;
+function prepareRows(
+  raw: Notice[],
+  plates: PlateDirectory,
+  lookAlikes: string[],
+  group: boolean,
+): Notice[] {
+  const matched: Notice[] = matchPlates(raw, plates, lookAlikes);
+  return group ? groupVisits<Notice>(matched, zonedDayKey) : matched;
 }
 
-/** Every location a row touches — the entrance it came in by, the exit it left by, or both. */
+/** The detections behind a row, oldest first. */
+function readsOf(n: Notice): Notice[] {
+  return n.reads ?? [n];
+}
+
+/** Every location a row touches, from the first sighting to the last. */
 function locationsOf(n: Notice): string[] {
-  const out: string[] = [];
-  if (n.entrance_location) out.push(n.entrance_location);
-  if (n.departure_location && n.departure_location !== n.entrance_location) {
-    out.push(n.departure_location);
-  }
-  return out;
+  return [
+    ...new Set(
+      readsOf(n)
+        .map((r) => r.entrance_location)
+        .filter((l): l is string => Boolean(l)),
+    ),
+  ];
 }
 
 /**
@@ -351,7 +317,6 @@ async function exportRows(
   scope: ExportScope,
   format: ExportFormat,
   users: Map<string, PersonInfo>,
-  plateOwners: Map<string, string | null>,
 ) {
   const fmt = EXPORT_FORMATS[format];
   const headers = [
@@ -368,11 +333,30 @@ async function exportRows(
     "Departure Location",
     "Departure Image URL",
     "Elapsed",
+    // Added at the end so existing column positions do not move.
+    "Departure License Plate",
+    "Matched Registered Plate",
+    "Other Sightings",
   ];
   const records: string[][] = rows.map((n) => {
     const arrival = n.arrival_time.toDate();
     const departure = n.departure_time?.toDate();
-    const person = personFor(n, users, plateOwners);
+    const person = personFor(n, users);
+    const reads = readsOf(n);
+    const departureRead = reads.find((r) => r.id === n.departure_id);
+    const matched = [...new Set(reads.map((r) => r.matched_plate).filter(Boolean))];
+    // Everything the arrival and departure columns do not already show.
+    const others = reads
+      .filter((r) => r.id !== reads[0].id && r.id !== n.departure_id)
+      .map((r) => {
+        const at = r.arrival_time.toDate();
+        return [
+          at.toLocaleDateString([], { timeZone: APP_TIME_ZONE }),
+          at.toLocaleTimeString([], { timeZone: APP_TIME_ZONE }),
+          r.entrance_location ?? "",
+          r.license_plate ?? "",
+        ].join(" ");
+      });
     return [
       person.account_type,
       person.name,
@@ -387,6 +371,9 @@ async function exportRows(
       departure ? n.departure_location ?? "" : "",
       departure ? n.departure_image_url ?? "" : "",
       departure ? formatElapsed(arrival.getTime(), departure.getTime()) : "",
+      departureRead?.license_plate ?? "",
+      matched.join("; "),
+      others.join("; "),
     ].map(String);
   });
 
@@ -522,6 +509,13 @@ function StatusBadge({ status }: { status?: string }) {
       </span>
     );
   }
+  if (key === "seen") {
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-blue-50 text-blue-700 border border-blue-100">
+        <span className="w-1.5 h-1.5 rounded-full bg-blue-400" />Seen
+      </span>
+    );
+  }
   return (
     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-500 border border-gray-200">
       <span className="w-1.5 h-1.5 rounded-full bg-gray-300" />Not set
@@ -571,12 +565,93 @@ const CELL = "px-3 transition-colors group-hover/entry:bg-gray-50";
 const ENTRY_EDGE = "border-b border-gray-100";
 const INNER_EDGE = "border-b border-gray-50";
 
-function PlateCell({ plate }: { plate?: string }) {
+/** The camera's reading, starred when it was matched to a different registered plate. */
+function PlateCell({ plate, matched }: { plate?: string; matched?: string }) {
   if (!plate) return <span className="text-xs text-gray-300">—</span>;
+  const note = matched ? `Read as ${plate}, matched to registered plate ${matched}` : "";
   return (
-    <span className="font-mono text-xs font-bold bg-gray-100 px-2.5 py-1 rounded tracking-wide">
-      {plate}
+    <span className="inline-flex items-center gap-1 whitespace-nowrap">
+      <span className="font-mono text-xs font-bold bg-gray-100 px-2.5 py-1 rounded tracking-wide">
+        {plate}
+      </span>
+      {matched && (
+        <span role="img" aria-label={note} title={note} className="text-sm leading-none text-yellow-400 cursor-help">
+          ★
+        </span>
+      )}
     </span>
+  );
+}
+
+/**
+ * One grouped entry: a line per detection, latest on top, with the cells that
+ * describe the whole visit spanning all of them. The plate spans too unless the
+ * cameras read it differently, in which case each line keeps its own reading.
+ */
+function VisitRows({ visit, person, edge }: { visit: Notice; person: PersonInfo; edge: string }) {
+  const lines = [...readsOf(visit)].reverse();
+  const samePlate = lines.every((r) => r.license_plate === visit.license_plate);
+  const arrivalDate = visit.arrival_time.toDate();
+  const departureDate = visit.departure_time?.toDate();
+  const span = `${CELL} py-2.5 align-middle ${edge}`;
+
+  const statusFor = (read: Notice) => {
+    if (lines.length === 1) return visit.status;
+    if (read.id === visit.departure_id) return "left";
+    // The first sighting keeps its own status; anything between or after is a repeat.
+    return read.id === lines[lines.length - 1].id ? read.status : "seen";
+  };
+
+  return (
+    <tbody className="group/entry">
+      {lines.map((read, i) => {
+        const first = i === 0;
+        const last = i === lines.length - 1;
+        const padding =
+          lines.length === 1 ? "py-2.5" : `${first ? "pt-3" : "pt-1.5"} ${last ? "pb-3" : "pb-1.5"}`;
+        const cell = `${CELL} ${padding} ${last ? edge : INNER_EDGE}`;
+        return (
+          <tr key={read.id}>
+            <td className={cell}><StatusBadge status={statusFor(read)} /></td>
+            {first && (
+              <td rowSpan={lines.length} className={span}>
+                <PersonTypeBadge type={person.account_type} />
+              </td>
+            )}
+            {first && (
+              <td rowSpan={lines.length} className={span}>
+                <span className="text-sm font-medium text-gray-900">{person.name}</span>
+              </td>
+            )}
+            <td className={`${cell} whitespace-nowrap`}><StampCell date={read.arrival_time.toDate()} /></td>
+            {first && (
+              <td rowSpan={lines.length} className={span}>
+                {departureDate ? (
+                  <span className="text-sm font-semibold text-gray-700 whitespace-nowrap">
+                    {formatElapsed(arrivalDate.getTime(), departureDate.getTime())}
+                  </span>
+                ) : (
+                  <span className="text-xs text-gray-300">—</span>
+                )}
+              </td>
+            )}
+            {samePlate ? (
+              first && (
+                <td rowSpan={lines.length} className={span}>
+                  <PlateCell plate={visit.license_plate} matched={visit.matched_plate} />
+                </td>
+              )
+            ) : (
+              <td className={cell}>
+                <PlateCell plate={read.license_plate} matched={read.matched_plate} />
+              </td>
+            )}
+            <td className={cell}><LocationCell location={read.entrance_location} /></td>
+            <td className={cell}><ImageCell url={read.image_url} /></td>
+          </tr>
+        );
+      })}
+    </tbody>
   );
 }
 
@@ -765,8 +840,9 @@ export default function AdminDashboardPage() {
   // card is right before any of the week is loaded.
   const [weekCount, setWeekCount] = useState<number | null>(null);
   const [userMap, setUserMap] = useState<Map<string, PersonInfo>>(new Map());
-  // normalised plate -> owning uid, or null when more than one person lists it.
-  const [plateOwners, setPlateOwners] = useState<Map<string, string | null>>(new Map());
+  const [plates, setPlates] = useState<PlateDirectory>(EMPTY_DIRECTORY);
+  // Which characters count as look-alikes, from Settings.
+  const [lookAlikes, setLookAlikes] = useState<string[]>(DEFAULT_LOOK_ALIKES);
 
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -828,6 +904,7 @@ export default function AdminDashboardPage() {
     const unsubscribe = onSnapshot(collection(db, "users"), (snapshot) => {
       const map = new Map<string, PersonInfo>();
       const owners = new Map<string, string | null>();
+      const byOwner = new Map<string, string[]>();
       snapshot.forEach((docSnap) => {
         const d = docSnap.data();
         map.set(docSnap.id, {
@@ -835,14 +912,28 @@ export default function AdminDashboardPage() {
           account_type: d.account_type || "",
           wardIds: Array.isArray(d.wardIds) ? d.wardIds : [],
         });
-        for (const plate of ownedPlates(d)) {
+        const owned = ownedPlates(d);
+        byOwner.set(docSnap.id, owned);
+        for (const plate of owned) {
           const prev = owners.get(plate);
           owners.set(plate, prev === undefined || prev === docSnap.id ? docSnap.id : null);
         }
       });
       setUserMap(map);
-      setPlateOwners(owners);
+      setPlates({ owners, byOwner });
     });
+    return () => unsubscribe();
+  }, [user]);
+
+  // The look-alike groups saved on the Settings page. Until something is saved
+  // (or if it cannot be read) the built-in groups apply.
+  useEffect(() => {
+    if (!user || !db) return;
+    const unsubscribe = onSnapshot(
+      doc(db, ...LOOK_ALIKES_DOC),
+      (snap) => setLookAlikes(snap.exists() ? parseLookAlikes(snap.data()) : DEFAULT_LOOK_ALIKES),
+      () => setLookAlikes(DEFAULT_LOOK_ALIKES),
+    );
     return () => unsubscribe();
   }, [user]);
 
@@ -910,11 +1001,11 @@ export default function AdminDashboardPage() {
   // photo while the departure half was never drawn at all — turning "group
   // pairs" off, the obvious way to ask for one row per detection, was itself
   // what made exit detections disappear. Exits are the only ones that can be
-  // affected: groupArrivals always consumes the `left` document, and only exit
+  // affected: grouping folds the `left` document into its visit, and only exit
   // cameras emit that status.
   const groupedNotices = useMemo(
-    () => (groupPairs ? groupArrivals(notices) : notices),
-    [notices, groupPairs],
+    () => prepareRows(notices, plates, lookAlikes, groupPairs),
+    [notices, plates, lookAlikes, groupPairs],
   );
 
   const stats = useMemo(() => {
@@ -972,7 +1063,12 @@ export default function AdminDashboardPage() {
         (n) =>
           n.ward_names.some((name) => name.toLowerCase().includes(q)) ||
           (n.person_name && n.person_name.toLowerCase().includes(q)) ||
-          (n.license_plate && n.license_plate.toLowerCase().includes(q))
+          // The name on screen, which for a matched row comes from the registry.
+          personFor(n, userMap).name.toLowerCase().includes(q) ||
+          // Any camera's reading, or the registered plate it was matched to.
+          readsOf(n).some((r) =>
+            [r.license_plate, r.matched_plate].some((p) => p?.toLowerCase().includes(q)),
+          )
       );
     }
     if (startDate || endDate) {
@@ -984,7 +1080,7 @@ export default function AdminDashboardPage() {
       });
     }
     if (startTime || endTime) {
-      // Either end of a visit counts. Keying on the arrival alone dropped a
+      // Any sighting in a visit counts. Keying on the arrival alone dropped a
       // car that left inside the window but drove in hours before it.
       const inWindow = (d: Date) => {
         const t = zonedTimeKey(d);
@@ -992,15 +1088,13 @@ export default function AdminDashboardPage() {
         if (endTime && t > endTime) return false;
         return true;
       };
-      filtered = filtered.filter(
-        (n) =>
-          inWindow(n.arrival_time.toDate()) ||
-          (n.departure_time ? inWindow(n.departure_time.toDate()) : false),
+      filtered = filtered.filter((n) =>
+        readsOf(n).some((r) => inWindow(r.arrival_time.toDate())),
       );
     }
     if (selectedPersonTypes.length > 0) {
       filtered = filtered.filter((n) =>
-        selectedPersonTypes.includes(personFor(n, userMap, plateOwners).account_type.toLowerCase())
+        selectedPersonTypes.includes(personFor(n, userMap).account_type.toLowerCase())
       );
     }
     if (selectedLocations.length > 0) {
@@ -1022,9 +1116,9 @@ export default function AdminDashboardPage() {
     return filtered;
     // userMap matters: the person-type filter resolves through it, so the list
     // has to recompute once the user directory arrives.
-  }, [groupedNotices, searchQuery, startDate, endDate, startTime, endTime, selectedLocations, selectedPersonTypes, statusFilter, userMap, plateOwners]);
+  }, [groupedNotices, searchQuery, startDate, endDate, startTime, endTime, selectedLocations, selectedPersonTypes, statusFilter, userMap]);
 
-  const personOf = (n: Notice) => personFor(n, userMap, plateOwners);
+  const personOf = (n: Notice) => personFor(n, userMap);
 
   // Derived from the loaded rows, not the filtered ones — otherwise selecting
   // one location would drop every other option out of the list and you could
@@ -1082,7 +1176,7 @@ export default function AdminDashboardPage() {
     if (scope === "current-filter") return filteredNotices;
 
     const dayKeyOf = (n: Notice) => zonedDayKey(n.arrival_time.toDate());
-    const group = (raw: Notice[]) => (groupPairs ? groupArrivals(raw) : raw);
+    const group = (raw: Notice[]) => prepareRows(raw, plates, lookAlikes, groupPairs);
 
     if (scope === "all") {
       return allLoaded ? groupedNotices : group((await fetchArrivals()).rows);
@@ -1104,7 +1198,7 @@ export default function AdminDashboardPage() {
     setExporting(true);
     setExportError(null);
     try {
-      await exportRows(await getExportRows(exportScope), exportScope, exportFormat, userMap, plateOwners);
+      await exportRows(await getExportRows(exportScope), exportScope, exportFormat, userMap);
       setExportModalOpen(false);
     } catch (err) {
       setExportError(err instanceof Error ? err.message : "Export failed.");
@@ -1491,7 +1585,7 @@ export default function AdminDashboardPage() {
                       <span>
                         <span className="block text-sm font-medium text-gray-900">Group</span>
                         <span className="block text-xs text-gray-500">
-                          Stack each matched departure over its arrival in one combined row, with elapsed time.
+                          Combine each car&rsquo;s arrival, repeat sightings and departure into one row, with elapsed time.
                         </span>
                       </span>
                     </label>
@@ -1543,73 +1637,14 @@ export default function AdminDashboardPage() {
                   </tr>
                 </thead>
                 {groupPairs ? (
-                  pagedNotices.map((notice, idx) => {
-                    const arrivalDate = notice.arrival_time.toDate();
-                    const departureDate = notice.departure_time?.toDate();
-                    const edge = idx === pagedNotices.length - 1 ? "" : ENTRY_EDGE;
-
-                    if (!departureDate) {
-                      return (
-                        <tbody key={notice.id} className="group/entry">
-                          <tr>
-                            <td className={`${CELL} py-2.5 ${edge}`}><StatusBadge status={notice.status} /></td>
-                            <td className={`${CELL} py-2.5 ${edge}`}><PersonTypeBadge type={personOf(notice).account_type} /></td>
-                            <td className={`${CELL} py-2.5 ${edge}`}>
-                              <span className="text-sm font-medium text-gray-900">{personOf(notice).name}</span>
-                            </td>
-                            <td className={`${CELL} py-2.5 whitespace-nowrap ${edge}`}><StampCell date={arrivalDate} /></td>
-                            <td className={`${CELL} py-2.5 ${edge}`}><span className="text-xs text-gray-300">—</span></td>
-                            <td className={`${CELL} py-2.5 ${edge}`}><PlateCell plate={notice.license_plate} /></td>
-                            <td className={`${CELL} py-2.5 ${edge}`}><LocationCell location={notice.entrance_location} /></td>
-                            <td className={`${CELL} py-2.5 ${edge}`}><ImageCell url={notice.image_url} /></td>
-                          </tr>
-                        </tbody>
-                      );
-                    }
-
-                    return (
-                      <tbody key={notice.id} className="group/entry">
-                        {/* Left (departure) — top half of the combined row */}
-                        <tr>
-                          <td className={`${CELL} pt-3 pb-1.5 ${INNER_EDGE}`}><StatusBadge status="left" /></td>
-                          <td rowSpan={2} className={`${CELL} py-2.5 align-middle ${edge}`}>
-                            <PersonTypeBadge type={personOf(notice).account_type} />
-                          </td>
-                          <td rowSpan={2} className={`${CELL} py-2.5 align-middle ${edge}`}>
-                            <span className="text-sm font-medium text-gray-900">{personOf(notice).name}</span>
-                          </td>
-                          <td className={`${CELL} pt-3 pb-1.5 whitespace-nowrap ${INNER_EDGE}`}>
-                            <StampCell date={departureDate} />
-                          </td>
-                          <td rowSpan={2} className={`${CELL} py-2.5 align-middle ${edge}`}>
-                            <span className="text-sm font-semibold text-gray-700 whitespace-nowrap">
-                              {formatElapsed(arrivalDate.getTime(), departureDate.getTime())}
-                            </span>
-                          </td>
-                          <td rowSpan={2} className={`${CELL} py-2.5 align-middle ${edge}`}>
-                            <PlateCell plate={notice.license_plate} />
-                          </td>
-                          <td className={`${CELL} pt-3 pb-1.5 ${INNER_EDGE}`}>
-                            <LocationCell location={notice.departure_location} />
-                          </td>
-                          <td className={`${CELL} pt-3 pb-1.5 ${INNER_EDGE}`}>
-                            <ImageCell url={notice.departure_image_url} />
-                          </td>
-                        </tr>
-                        {/* Arrived — bottom half of the combined row */}
-                        <tr>
-                          <td className={`${CELL} pt-1.5 pb-3 ${edge}`}><StatusBadge status="arrived" /></td>
-                          <td className={`${CELL} pt-1.5 pb-3 whitespace-nowrap ${edge}`}>
-                            <StampCell date={arrivalDate} />
-                          </td>
-                          <td className={`${CELL} pt-1.5 pb-3 ${edge}`}>
-                            <LocationCell location={notice.entrance_location} />
-                          </td>
-                          <td className={`${CELL} pt-1.5 pb-3 ${edge}`}><ImageCell url={notice.image_url} /></td>
-                        </tr>
-                      </tbody>
-                    );
-                  })
+                  pagedNotices.map((notice, idx) => (
+                    <VisitRows
+                      key={notice.id}
+                      visit={notice}
+                      person={personOf(notice)}
+                      edge={idx === pagedNotices.length - 1 ? "" : ENTRY_EDGE}
+                    />
+                  ))
                 ) : (
                   <tbody className="divide-y divide-gray-50">
                     {pagedNotices.map((notice) => {
@@ -1630,7 +1665,7 @@ export default function AdminDashboardPage() {
                             <TimeRangeCell arrival={arrivalDate} departure={departureDate} />
                           </td>
                           <td className="px-3 py-2.5">
-                            <PlateCell plate={notice.license_plate} />
+                            <PlateCell plate={notice.license_plate} matched={notice.matched_plate} />
                           </td>
                           <td className="px-3 py-2.5">
                             <LocationCell location={notice.entrance_location} />

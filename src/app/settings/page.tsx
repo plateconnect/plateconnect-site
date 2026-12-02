@@ -17,6 +17,15 @@ import Sidebar from "@/components/Sidebar";
 import { useAuth } from "@/context/AuthContext";
 import { db } from "@/lib/firebase";
 import { APP_TIME_ZONE, currentZoneAbbreviation, formatDateShort, formatTimeShort } from "@/lib/appTime";
+import {
+  DEFAULT_LOOK_ALIKES,
+  LOOK_ALIKES_DOC,
+  MAX_LOOK_ALIKE_GROUPS,
+  MAX_LOOK_ALIKE_GROUP_LENGTH,
+  cleanLookAlikeGroup,
+  cleanLookAlikeGroups,
+  parseLookAlikes,
+} from "@/lib/visits";
 
 // Keep in step with functions/retention.js and the arrivalRetention rule in
 // firestore.rules (which is what actually enforces the bounds).
@@ -199,6 +208,153 @@ function ArrivalRetentionCard({ uid }: { uid: string | undefined }) {
   );
 }
 
+/**
+ * Which characters the plate reader mixes up. The Admin Dashboard uses them to
+ * recognise a misread plate as a registered one: if changing a single character
+ * of a reading for another one in its group gives a plate that exactly one
+ * person has registered, the row is shown under that person with a star. The
+ * reading itself is never changed. Saved to settings/lookAlikeCharacters, which
+ * the existing settings rule already lets admins write.
+ */
+function LookAlikeCard({ uid }: { uid: string | undefined }) {
+  // undefined while loading, null when nothing is saved (the defaults apply).
+  const [saved, setSaved] = useState<string[] | null | undefined>(undefined);
+  const [rows, setRows] = useState<string[]>(DEFAULT_LOOK_ALIKES);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!db) return;
+    return onSnapshot(
+      doc(db, ...LOOK_ALIKES_DOC),
+      (snap) => {
+        const groups = snap.exists() ? parseLookAlikes(snap.data()) : null;
+        setSaved(groups);
+        setRows(groups ?? DEFAULT_LOOK_ALIKES);
+      },
+      () => setSaved(null),
+    );
+  }, []);
+
+  const effective = saved ?? DEFAULT_LOOK_ALIKES;
+  const cleaned = cleanLookAlikeGroups(rows);
+  // A single character has nothing to swap with. A blank row is just unfilled.
+  const tooShort = rows.map((r) => cleanLookAlikeGroup(r).length === 1);
+  const valid = !tooShort.some(Boolean);
+  const dirty = saved !== undefined && JSON.stringify(cleaned) !== JSON.stringify(effective);
+
+  const update = (i: number, text: string) =>
+    setRows((prev) => prev.map((r, j) => (j === i ? cleanLookAlikeGroup(text) : r)));
+
+  const save = async () => {
+    if (!db || !valid) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await setDoc(
+        doc(db, ...LOOK_ALIKES_DOC),
+        { groups: cleaned, updatedAt: serverTimestamp(), updatedBy: uid ?? null },
+        { merge: true },
+      );
+      setMessage({ ok: true, text: "Saved." });
+    } catch (err) {
+      setMessage({ ok: false, text: err instanceof Error ? err.message : "Could not save." });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="bg-white border border-gray-200 rounded-xl p-6 shadow-sm mt-4">
+      <h2 className="text-lg font-semibold text-gray-800">Look-alike characters</h2>
+      <p className="text-gray-500 mt-2 max-w-2xl">
+        The plate reader sometimes mixes up characters that look alike, such as <code className="font-mono">1</code>,{" "}
+        <code className="font-mono">I</code> and <code className="font-mono">T</code>. Characters in the same group
+        can stand in for one another when a reading is matched to a registered plate. One swap at most, and
+        only when exactly one person has that plate. The reading itself is never changed; a matched row is
+        marked with a <span className="text-yellow-400">&#9733;</span> on the Admin Dashboard.
+      </p>
+
+      <div className="mt-5 space-y-2">
+        {rows.length === 0 && (
+          <p className="text-sm text-gray-500">No groups, so misread plates are not matched.</p>
+        )}
+        {rows.map((row, i) => (
+          <div key={i} className="flex items-center gap-3">
+            <input
+              type="text"
+              value={row}
+              onChange={(e) => update(i, e.target.value)}
+              maxLength={MAX_LOOK_ALIKE_GROUP_LENGTH * 2}
+              spellCheck={false}
+              autoCapitalize="characters"
+              aria-label={`Look-alike group ${i + 1}`}
+              placeholder="e.g. 1IT7"
+              className="w-48 rounded-lg border border-gray-200 px-3 py-2 font-mono text-sm uppercase tracking-[0.35em] focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            <button
+              type="button"
+              onClick={() => setRows((prev) => prev.filter((_, j) => j !== i))}
+              aria-label={`Remove group ${i + 1}`}
+              className="rounded-lg px-2 py-1 text-sm text-gray-400 transition hover:bg-gray-100 hover:text-gray-700"
+            >
+              Remove
+            </button>
+            {tooShort[i] && <span className="text-xs text-red-600">Needs at least two characters.</span>}
+          </div>
+        ))}
+      </div>
+
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => setRows((prev) => [...prev, ""])}
+          disabled={rows.length >= MAX_LOOK_ALIKE_GROUPS}
+          className="rounded-lg border border-gray-200 px-3 py-2 text-sm font-medium text-gray-600 transition hover:bg-gray-50 disabled:opacity-50"
+        >
+          Add group
+        </button>
+        <button
+          type="button"
+          onClick={() => setRows(DEFAULT_LOOK_ALIKES)}
+          className="rounded-lg px-3 py-2 text-sm text-gray-500 transition hover:bg-gray-50"
+        >
+          Reset to defaults
+        </button>
+        <button
+          type="button"
+          onClick={save}
+          disabled={busy || !dirty || !valid}
+          className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+        >
+          {busy ? "Saving\u2026" : "Save"}
+        </button>
+      </div>
+
+      {message && (
+        <p className={`mt-2 text-xs ${message.ok ? "text-green-600" : "text-red-600"}`}>{message.text}</p>
+      )}
+
+      <div className="mt-4 border-t border-gray-100 pt-4 text-xs text-gray-500 space-y-1">
+        <p>
+          Currently:{" "}
+          <span className="font-medium text-gray-700">
+            {saved === undefined
+              ? "loading\u2026"
+              : effective.length === 0
+                ? "no groups"
+                : `${effective.join(", ")}${saved === null ? " (defaults \u2014 not saved yet)" : ""}`}
+          </span>
+        </p>
+        <p className="text-gray-400">
+          Letters and digits only. A character can be in more than one group. Changes apply to the Admin
+          Dashboard as soon as they are saved.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export default function SettingsPage() {
   const offsetLabel = currentZoneAbbreviation();
   const { user, isAdmin, loading } = useAuth();
@@ -241,6 +397,8 @@ export default function SettingsPage() {
           </div>
 
           <ArrivalRetentionCard uid={user?.uid} />
+
+          <LookAlikeCard uid={user?.uid} />
 
           <div className="bg-white border border-gray-200 rounded-xl p-6 shadow-sm mt-4">
             <h2 className="text-lg font-semibold text-gray-800">Coming soon</h2>
