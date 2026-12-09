@@ -1712,13 +1712,15 @@ export default function AdminDashboardPage() {
 
       {exportModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 px-4 py-6">
-          <div className="w-full max-w-md rounded-2xl border border-gray-200 bg-white shadow-xl">
-            <div className="border-b border-gray-100 px-5 py-4">
+          {/* Capped at the viewport: header and buttons stay put and the
+              options scroll, so Export is always reachable on short screens. */}
+          <div className="flex max-h-full w-full max-w-md flex-col rounded-2xl border border-gray-200 bg-white shadow-xl">
+            <div className="shrink-0 border-b border-gray-100 px-5 py-4">
               <h2 className="text-lg font-semibold text-gray-900">Export notices</h2>
               <p className="mt-1 text-sm text-gray-500">Choose what and in which format to export.</p>
             </div>
 
-            <div className="space-y-2 px-5 py-4">
+            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain px-5 py-4">
               {exportOptions.map((option) => {
                 const checked = exportScope === option.value;
                 return (
@@ -1788,7 +1790,7 @@ export default function AdminDashboardPage() {
               {exportError && <p className="text-xs text-red-600">{exportError}</p>}
             </div>
 
-            <div className="flex justify-end gap-2 border-t border-gray-100 px-5 py-4">
+            <div className="flex shrink-0 justify-end gap-2 border-t border-gray-100 px-5 py-4">
               <button
                 onClick={() => setExportModalOpen(false)}
                 disabled={exporting}

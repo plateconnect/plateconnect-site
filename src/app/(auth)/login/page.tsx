@@ -19,7 +19,7 @@ export default function LoginPage() {
     try {
       if (!auth) throw new Error("Firebase not initialized");
       await signInWithEmailAndPassword(auth, email, password);
-      router.push("/dashboard");
+      router.push("/admin");
     } catch {
       setError("Invalid email or password.");
     } finally {
